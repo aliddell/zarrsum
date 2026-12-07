@@ -6,8 +6,7 @@ the public API, or the catalog. The default commands need no Hermes installation
 
 The optional environment needs Python 3.11 or later and an approved `hermes-core`
 build with `RcloneAdapter.run_files`. The reviewed implementation is Hermes
-`fef49c5` on `agent/bruno`. It includes the retained file-only patch and Reef's
-absolute cluster-path fixes.
+`fef49c5`. It includes exact-file transfer support and absolute cluster-path fixes.
 An unpatched package fails when this backend is selected. It does not fall back
 to recursive folder transfer.
 

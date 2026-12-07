@@ -1,350 +1,302 @@
 # zarrsum
 
-A Zarr-aware content id for versioning Zarr datasets at scale.
+Experimental dataset versioning for large Zarr datasets and reproducible job inputs.
 
-`zarrsum` gives a Zarr store one portable id. The id does not depend on the node, the
-file-enumeration order, file mtimes, or the chunk-key separator. A manifest can pin a
-dataset by this id. The id is a BLAKE3 Merkle tree, so a new version re-hashes only what
-changed, and the manifest can pin a whole store or a subset of its arrays.
+The workflow has three parts:
 
-## What the id is
+1. **Version and publish.** Declare the dataset members and select the evidence that
+   identifies a release. Publish a new metadata version without changing an older one.
+2. **Transfer and verify.** Recover an exact retained release through local storage or
+   S3. Keep locations separate from identity. Record what the operation checked.
+3. **Load the selected inputs.** Prepare a job's files before loader construction.
+   Keep that job on its selected version while other users publish updates.
 
-- A **BLAKE3 Merkle tree**: chunk -> array -> group -> store, then a dataset id that
-  combines the store ids with the non-Zarr files.
-- **Two leaf policies.** `bytes` reads and hashes every payload byte. It requires a
-  stable source. `inventory` records the size and mtime of each payload file. It still
-  requires enumeration and file stats. It can miss an edit that preserves both fields.
-  Storage corruption can also preserve them. Metadata and non-Zarr files are hashed
-  in full under both policies. The formats differ: `zarrsum-id/1` and `zarrsum-inv/2`.
-  Use the bytes policy for fresh content verification.
-- **Zarr-aware**: it reads the key encoding from the array metadata, so it handles Zarr v2
-  and the Zarr v3 `c/0/0/0` default. The leaf of the tree is a **data file**: for an
-  unsharded array that is one chunk; for a sharded Zarr v3 array that is one shard (which
-  holds many inner chunks). zarrsum hashes the file; it does not look inside a shard. The
-  inner-chunk layout is still captured, because it lives in the array metadata, which is
-  hashed. Non-Zarr files (for example sidecar JSON) are hashed on their own and combined at
-  the end.
-- Under either policy, a re-chunk, a re-shard, or a re-compress changes the id (the metadata
-  and the file inventory change); a `dimension_separator` or `chunk_key_encoding` change
-  alone does not.
+The original Zarr-aware hasher remains available. The release and reference interfaces
+are proof-of-concept extensions. Their formats and guarantees differ.
 
-The byte-level format is frozen in [`SPEC.md`](SPEC.md), with test vectors in
-`tests/test_identity.py`. A second implementation that follows `SPEC.md` computes the same id.
+Status checked on 2026-11-25 against commit `bdfa6e7`.
+The release and reference interfaces remain experimental.
+
+## Choose an interface
+
+| Need | Interface | Identity and behavior |
+|---|---|---|
+| Hash an existing Zarr dataset or pin an array/group | `zarrsum`, `zarrsum-manifest` | Normalized BLAKE3 Merkle IDs. Optional file-attribute policy. |
+| Retain exact declared files and recover them through S3 | `zarrsum-release` | Separate retained-object release IDs. Publication retains bytes. Recovery checks complete content. |
+| Register a producer revision, imported digests, or sampled evidence | `python -m zarrsum.revision_refs` | A SHA-256 document ID identifies the declared metadata and evidence. Registration does not copy payloads. |
+| Share a reference through the catalog and prepare job inputs | `zarrsum-reference` | Freezes an exact reference resolution. Prepares metadata and hard-linked payloads from mounted storage. |
+
+These IDs and release formats are not interchangeable.
+A document that contains a producer assertion does not establish full-byte integrity.
+The newer reference workflow does not yet stage its payloads from S3.
 
 ## Install
 
-```
+Use Python 3.10 or later. From a checkout of the required published revision:
+
+```sh
 pip install -e .
 ```
 
-The only runtime dependency is `blake3`. Python 3.10 or newer.
+The base package requires `blake3`. For S3 workflows:
 
-## Use
-
-Command line:
-
-```
-zarrsum /path/to/store.zarr                    # dataset id + per-store ids (bytes policy)
-zarrsum /path/to/store.zarr --policy inventory # (size, mtime) id, no byte reads
-zarrsum /path/to/dataset_dir --arrays --groups # also per-array and per-group ids (subset pins)
-zarrsum /path/to/store.zarr --json             # full result as JSON
-zarrsum /path/to/store.zarr --workers 1        # serial (default: auto-parallel)
-zarrsum /path/to/store.zarr --fence            # abort if a file changes mid-hash
-zarrsum /path/to/store.zarr --min-quiet 60     # refuse if the newest mtime is < 60 s old
+```sh
+pip install -e '.[remote]'
 ```
 
-The id itself assumes a quiescent store; it is not defined for a store being written. Two
-optional guards help enforce that: `--min-quiet SECONDS` refuses to start while the newest
-file was touched inside the window, and `--fence` re-stats every file after hashing and
-aborts if any changed during the run (an in-place edit, an append, or a metadata rewrite). A
-file created after the crawl is not seen by either; neither is a substitute for quiescing
-writes.
+Install rclone separately for native directory transfers. Direct OZX output uses the
+SDK instead. Catalog workflows also require the actual Scientific Dataset Catalog client
+from an authorized source. The optional Hermes adapter requires a compatible Hermes
+build and Python 3.11 or later. See [HERMES.md](HERMES.md).
 
-Library:
+## Hash and pin existing data
+
+```sh
+zarrsum /path/to/store.zarr
+zarrsum /path/to/dataset --arrays --groups --json
+zarrsum /path/to/store.zarr --policy inventory
+zarrsum-manifest add manifest.json training_data /path/to/data
+zarrsum-manifest verify manifest.json training_data
+```
+
+The default `bytes` policy reads and hashes every payload byte.
+The `inventory` policy records payload length and mtime without reading payload contents.
+Both policies hash metadata and non-Zarr files in full. They produce different formats:
+`zarrsum-id/1` and `zarrsum-inv/2`. Attribute evidence can miss changed or corrupt bytes.
+
+The Merkle hierarchy is chunk or shard, array, group, store, then dataset.
+The hasher reads Zarr v2 and v3 key encodings. It hashes a complete shard as one file.
+Under the bytes policy, node location, enumeration order, and file mtimes do not change
+the ID. An equivalent chunk-key separator change does not change it.
+Rechunking, resharding, or recompression changes the ID.
+See [SPEC.md](SPEC.md) for the identity contract and test vectors.
+
+The hasher supports parallel reads through `--workers`. It requires a stable source.
+`--min-quiet SECONDS` checks recent mtimes. `--fence` checks file attributes after hashing.
+Neither guard creates a snapshot or detects every possible concurrent edit.
+
+A manifest can pin a whole dataset or a selected array/group:
+
+```sh
+zarrsum-manifest add manifest.json site_a /path/to/data --unit array --path g/a1
+zarrsum-manifest verify manifest.json site_a
+```
+
+Keep the manifest in Git. DVC can store and transfer the bytes while this manifest
+records the Zarr-aware ID. See [examples/dvc_demo.sh](examples/dvc_demo.sh).
+The manifest verify command uses the recorded policy. An inventory pin is not a
+fresh full-content check.
+
+The Python interface is also available:
 
 ```python
 import zarrsum
-r = zarrsum.hash_dataset("/path/to/store.zarr", policy="inventory")
-print(r["dataset_id"])
-for relpath, array_id, n_files in r["arrays"]:
-    print(relpath, array_id, n_files)
+
+result = zarrsum.hash_dataset("/path/to/store.zarr", policy="bytes")
+print(result["dataset_id"])
 ```
 
-`hash_dataset` returns a dict with `dataset_id`, `format`, `policy`, `stores`, `groups`,
-`arrays`, and counts. All values are JSON-safe.
+## Publish and recover retained releases
 
-## Manifest and DVC
+The computed-path publisher accepts a complete descriptor. It generates declared paths
+instead of traversing the source tree. It retains each unique object's bytes.
+It does not discover omitted sidecars or certify that the declared Zarr data is valid.
 
-A storage tool moves the bytes; zarrsum records and checks the identity. The manifest is a
-small JSON file (keep it in git) that pins each dataset by its zarrsum id.
+With a descriptor from [RELEASES.md](RELEASES.md):
 
-```
-zarrsum-manifest add manifest.json training_data /path/to/data --policy inventory
-zarrsum-manifest verify manifest.json training_data          # exit 0 if it matches its pin
-```
-
-To pin a subset instead of the whole store, name the node with `--unit` and `--path` (the
-path a group or array has under `zarrsum --groups`/`--arrays`). `verify` then recomputes and
-compares that node alone, so a change to a sibling array leaves the pin valid:
-
-```
-zarrsum-manifest add manifest.json site_a /path/to/data --unit array --path g/a1
-zarrsum-manifest verify manifest.json site_a                 # compares the g/a1 array id
+```sh
+zarrsum-release publish retained source descriptor.json \
+  --source-id snapshot-A --assume-immutable-source --workers 8
+zarrsum-release verify retained "$RELEASE_ID"
+zarrsum-release restore retained "$RELEASE_ID" restored
 ```
 
-A typical flow with DVC (which stores and transfers the data):
+`RELEASE_ID` is the complete ID returned by publication.
+The source ID must name a stable revision. The flag records the caller's assertion;
+it does not make mutable storage immutable. Retained bytes must remain protected.
+Existing destinations are refused.
 
-```
-dvc add data                                             # DVC: one pointer in git + the bytes
-zarrsum-manifest add manifest.json training_data data    # pin the identity
-git add -A && git commit -m "track + pin" && dvc push    # bytes -> remote (S3, Reef, ...)
-# elsewhere: a fresh clone
-dvc pull                                                  # bytes <- remote
-zarrsum-manifest verify manifest.json training_data      # prove you got the exact dataset
-```
+Publication supports partition checkpoints and explicit parent/change-list updates.
+A supplied change list must be complete. It is an assertion, not automatic change
+detection. Omitted changes select the retained parent's bytes.
+The original hasher does not gain a persistent incremental cache from this interface.
 
-The verify step is what the manifest adds over DVC alone: a portable, Zarr-aware check that
-the bytes you fetched are the exact dataset the manifest names. See `examples/dvc_demo.sh`
-for a runnable end-to-end demo (including a tamper check).
+### S3 and alternative locations
 
-## Test
+Configure private SDK credentials, a matching private rclone configuration, and a named
+remote as described in [RELEASES.md](RELEASES.md) and [LOCATIONS.md](LOCATIONS.md).
+Credential values do not belong in release documents.
 
-```
-python tests/test_semantics.py     # or: pytest
-```
+Set the endpoint, bucket, and region for your store. Create an SDK profile named
+`dataset-publisher` and a matching rclone remote named `payload` before this command:
 
-The tests check the two guarantees that matter: a separator change does not move the id,
-and a re-chunk does.
-
-## Status
-
-Proof of concept. The core hasher works. It is validated on synthetic stores and on one
-real Zarr v2 dataset: 856 GB across 152,359 chunk files in 9,035 arrays, in 71 stores,
-with non-Zarr sidecar files interleaved (2026-10-19). Still to come: an incremental cache
-keyed by `(relpath, size, mtime)` so a new version re-hashes in minutes, parallel reads,
-and the DVC manifest integration.
-## Computed-path release experiment
-
-See [RELEASES.md](RELEASES.md) for the experimental release interface. It publishes from
-declared paths and retains bytes for recovery. Its release IDs are separate from the
-existing normalized zarrsum IDs.
-
-## Experimental direct-rclone release remotes
-
-Install `pip install '.[remote]'`. Install rclone separately. Hermes is not required.
-This bounded prototype accepts exact release IDs. It retains the existing release format.
-The current graph limit is 10,000 files. The current object limit is 32 MiB.
-It is not a production retention service.
-
-Keep the SDK credentials in a private AWS profile file. Keep matching credentials in a
-private rclone S3 config. The config must set an explicit endpoint, region, `env_auth=false`,
-and `force_path_style`. The SDK profile and the named rclone remote must use matching
-credentials. The release config stores profile and config-file references only.
-Use HTTPS for a public endpoint. HTTP is restricted to numeric private addresses.
-The compute test adds an exact allocated-endpoint check in its harness.
-
-For a prepared sender store, use this sequence. Set the paths and release ID first.
-The `fixture` profile and `payload` rclone remote refer to private credential files.
-Removing the alias does not remove data.
-
-```bash
+```sh
 zarrsum-release remote --config remotes.json add test \
-  --endpoint http://10.1.2.3:13900 --bucket release-test --prefix retained \
-  --region garage --addressing-style path --profile fixture \
+  --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --prefix retained \
+  --region "$S3_REGION" --addressing-style path --profile dataset-publisher \
   --rclone-remote payload --rclone-config /private/rclone.conf
-zarrsum-release remote --config remotes.json list
-zarrsum-release push "$SENDER" "$RELEASE" --remote test --remotes remotes.json --evidence evidence/push
-zarrsum-release fetch "$CACHE" "$RELEASE" --remote test --remotes remotes.json --evidence evidence/fetch
-zarrsum-release checkout "$CACHE" "$RELEASE" "$CHECKOUT" --evidence evidence/checkout
-zarrsum-release verify "$CACHE" "$RELEASE" --destination "$CHECKOUT"
-zarrsum-release pull "$CACHE" "$RELEASE" "$SECOND_CHECKOUT" --remote test --remotes remotes.json --evidence evidence/pull
-zarrsum-release remote --config remotes.json remove test
 ```
 
-`--rclone-binary` and `--rclone-config` select explicit transport settings for each remote
-operation. `--bwlimit` supports bounded test transfers. Fetch creates no working checkout.
-Pull fetches, constructs a private checkout, and freshly verifies it before exposure.
-Checkout and destination verify work with the remote server stopped. `restore` remains
-available with its existing behavior. An existing destination is preserved.
+The SDK and rclone credentials, endpoint, region, and addressing mode must agree.
+The rclone S3 configuration must explicitly set `env_auth=false` and `force_path_style`.
+Use HTTPS for public endpoints. HTTP is restricted to numeric private addresses.
 
-The backend copies bounded exact-key batches. It checks source presence before copying.
-It does not expand a missing file into a directory. It always copies each selected key.
-The release layer separately checks BLAKE3, complete graph membership, existing cache
-bytes, and destination bytes. Transfer success is not a verification receipt.
-SIGTERM cancels a CLI transfer and cleans its child processes and private temporary area.
-An external SIGKILL or host loss cannot run process cleanup. A new attempt still requires
-a complete byte check before success. Partial-download reuse is not implemented.
+For an already configured remote:
 
-### Experimental pinned push retry
-
-An interrupted push leaves its original `push.plan.json` and `push.submission.json` in
-the selected evidence directory. Retry the same release, sender path, remote, and prefix.
-Supply the original digest from the submission record. Do not edit the plan.
-
-```bash
-zarrsum-release push "$SENDER" "$RELEASE" --remote test --remotes remotes.json \
-  --evidence evidence/retry --resume-plan evidence/first/push.plan.json \
-  --plan-digest "$ORIGINAL_PLAN_BLAKE3"
+```sh
+zarrsum-release push "$SENDER" "$RELEASE_ID" --remote test \
+  --remotes remotes.json --evidence evidence/push --transfer-batch-size 1024
+zarrsum-release pull "$CACHE" "$RELEASE_ID" "$CHECKOUT" --remote test \
+  --remotes remotes.json --evidence evidence/pull --transfer-batch-size 1024
 ```
 
-Resume checks the plan identity against the complete source graph and destination.
-It reads and verifies existing target content before reusing any key. It preserves the
-original plan bytes and digest. Target readback and conditional root publication still run.
-A corrupt existing object causes refusal. The remote owner must restore or remove the
-identified corrupt object before retry. This command does not silently overwrite it.
-The 10,000-entry child-plan limit remains. Current remote graph and scratch budgets
-are specified below.
+Direct rclone needs no Hermes service. The release layer checks graph membership,
+lengths, BLAKE3 digests, reused cache objects, and destination content.
+Transfer success alone is not a release verification receipt.
+An interrupted push can retry its frozen plan with `--resume-plan` and `--plan-digest`.
+Keep the plan index and its child files together. Partial-download reuse is not implemented.
 
-`--transfer-timeout SECONDS` bounds each rclone subprocess, including probes and copies.
-Its default is 3600 seconds. Use an explicit smaller value for bounded failure tests.
-An expired deadline stops and reaps the child process and fails the operation. It does
-not mark a partial remote release complete. This bound is separate from rclone's HTTP
-idle timeout and from the allocation time limit.
+`zarrsum-release prepare` can select a complete verified cache or an accessible declared
+retained store. Its reference uses Hermes-shaped `storage_platform` and `location_uri`
+fields. It supports local `reef`/`sf_hpc` stores in the matching execution context and
+configured S3 stores. A location change does not change the release ID.
+URI syntax does not provide credentials or a route between clusters.
 
-### Bounded multi-plan pushes
+Use `--rclone-binary` and `--rclone-sha256` to select and check an approved executable.
+Without an expected digest, receipts record the observed binary without claiming an
+approved pin. `--transfer-timeout` bounds each native subprocess.
+The optional Hermes library and managed HTTP integrations are selected through Python.
+They preserve release-layer checks. They do not deploy a service or add a general
+managed CLI. See [HERMES.md](HERMES.md) and [MANAGED-TRANSFERS.md](MANAGED-TRANSFERS.md).
 
-A push whose complete nonroot graph exceeds 10,000 entries now writes a version 2
-index at `push.plan.json`. The index pins the release ID, absolute sender root,
-destination, repository endpoint, ordered child hashes, and entry counts. Child plans
-live under `plans/<digest>.json` beside the index. Each child retains the 10,000-entry
-limit. The index permits at most 64 children and 64 KiB; each child permits at most
-32 MiB. Current remote graph limits appear below. The index separates the graph count from
-the per-child plan limit; it does not remove graph validation or scratch budgets.
+## Register references with an explicit evidence policy
 
-The child union must cover the exact required nonroot graph. Missing, duplicate, foreign,
-misordered, or changed entries fail validation before transfer. The root never enters a
-bulk plan. Publication still requires fresh verification of the complete target graph.
-An existing remote object must pass a fresh byte check before reuse.
+For large retained datasets, a publisher can avoid a separate full scan by importing
+digests or trusting a producer's exact revision. Registration creates a small release
+document. It does not transfer data, verify an imported digest, or enforce retention.
 
-Resume uses the same `--resume-plan` and `--plan-digest` options as a single-plan push.
-Keep the index and its entire sibling `plans/` directory together. The digest identifies
-the index; the index identifies every child. An indexed retry preserves those bytes and
-skips content that passes the remote byte checks. Legacy version 1 plans remain supported.
+| Registration mode | Payload work at registration | Limit |
+|---|---|---|
+| `full` | Hash every declared byte. | Requires a stable source. |
+| `producer-digest` | No payload access. | Trusts supplied full BLAKE3 digests. |
+| `immutable-reference` | No payload access. | Trusts the asserted retained storage version. |
+| `producer-revision` | No payload access. | Trusts the producer's scoped revision, without requiring digests. |
+| `header-footer` | Read up to 64 KiB at each end. | Misses changes outside those ranges. |
+| `random-blocks` | Read up to eight 64 KiB blocks. | Misses unsampled changes. |
+| `size-mtime` | Record length and nanosecond mtime. | Misses byte changes that preserve both attributes. |
 
+All modes require complete declared membership. The document ID is not a digest of
+all dataset bytes. Full payload digests use BLAKE3. See [REFERENCE-POC.md](REFERENCE-POC.md)
+for descriptors and the separate verification policies.
 
-### Prepare releases from candidate locations
-
-The experimental `zarrsum-release prepare` command selects a verified local cache or
-an accessible retained store. It accepts Hermes-shaped filesystem and S3 location records.
-It returns verified ordinary files and a receipt for a future job-submission adapter.
-See [LOCATIONS.md](LOCATIONS.md) for the reference format, access mapping, byte budget,
-URI proposal, and integration limits. This does not deploy a Katamari submission hook.
-### Bounded remote graph validation
-
-The experimental remote graph reader now keeps expected membership, registry namespaces,
-file records, object identities, metadata cache, and missing-object indexes in a private
-SQLite scratch directory. It processes one manifest at a time. Registry validation and
-path generation iterate registry lines instead of building full Python ID lists. The
-release identity and object bytes do not change.
-
-The current declared-file cap is 200,000. This is a finite supported-input bound, not a
-performance claim. Each metadata or payload body retains its 32 MiB limit. Each graph
-workspace has an 8 MiB SQLite page cache, disabled mmap, disk temporary storage, and a
-2 GiB database limit. Decoded JSON and library memory are additional; RSS must be measured.
-Keep TMPDIR on private scratch with sufficient space. Workspace files are disposable and
-removed when the operation releases them. Host loss may require owned-scratch cleanup.
-
-Push and large fetch construct ordered child plans incrementally. Each child stays at
-10,000 entries; the index keeps its existing count and byte bounds. The validator checks
-strict global key order, expected content, and exact total coverage without retaining a
-whole-graph seen set. Fetch still admits only checked content and requires full graph
-verification before a verified checkout. Pinned push retries preserve their existing rules.
-
-Full subprocess commands and transfer results are recorded in `commands.jsonl` and
-`transfers.jsonl` in the evidence directory. Each has a 64 MiB limit. CLI JSON retains at
-most 256 preview records and includes full record counts. Do not treat the preview length
-as the number of processes or transfers. Transfer and destination byte checks are unchanged.
-
-### Native transfer batch size
-
-`--transfer-batch-size N` selects 1 to 1,024 exact keys per native copy. The default
-remains 64. It does not change child-plan bytes, release identity, rclone concurrency,
-source/destination presence checks, target readback, or destination byte verification.
-The direct backend also limits the encoded file list to 512 KiB before starting rclone.
-Operation output records the selected batch size. For the tested small-file workflow,
-select 1,024 keys explicitly on `push`, `fetch`, or `pull`:
-
-```bash
-zarrsum-release push "$SENDER" "$RELEASE" --remote test --remotes remotes.json \
-  --evidence evidence/push --transfer-batch-size 1024
+```sh
+python -m zarrsum.revision_refs register descriptor.json \
+  --mode producer-revision --output A.release.json > A.registration.json
 ```
 
-Use `--transfer-batch-size 64` to select the default size explicitly. The Bruno two-host
-test on 2026-11-19 used 100,000 unique 1 KiB files and two trials per size. Mean verified
-push time fell from 889 to 481 seconds. Mean cold pull time fell from 638 to 261 seconds.
-The runtime used base `66a0ec4` with the batch-control changes published here.
-The [test record](https://github.com/aliddell/data-versioning/blob/c5c9ab6/reference/2026-11-19-bruno-stall-diagnostic.md)
-contains source hashes and complete evidence. These measurements do not establish
-performance for other networks or file sizes.
+This command reads the descriptor only. The producer must retain the exact payload
+revision. A metadata revision gets another document and ID while it can reuse the same
+payload revision. Keep both documents and pin each experiment to its selected ID.
 
-## Experimental release references and submitted jobs
+### Publish through the catalog and prepare job inputs
 
-[REFERENCE-POC.md](REFERENCE-POC.md) describes six explicit registration strategies.
-They separate full hashing, imported producer digests, version assertions, and sampling.
-The new interface does not change the existing transfer verification defaults.
+`zarrsum-reference` publishes shared documents and records their exact IDs in the
+Scientific Dataset Catalog. It can list versions, resolve a selected ID, and freeze
+that resolution for a job. See [REFERENCE-WORKFLOW.md](REFERENCE-WORKFLOW.md) for the
+required publication configuration, catalog client, and complete commands.
 
-The optional `metadata_releases`, `catalog_releases`, and `submissions` modules support
-owned integration tests. They preserve metadata revisions and exact job inputs.
-Catalog tests use the pinned external client and an HTTP test transport. Submission
-tests use a durable journal and refuse automatic resubmission after uncertain dispatch.
-The examples name Reef fixture resources. Production deployment and a storage retention
-agreement remain separate work. The optional catalog modules do not add dependencies
-to the reference registration CLI.
+Preparation uses that frozen resolution and an explicit verification policy:
 
-## Experimental direct OZX output
-
-`zarrsum-release pull --ozx RELEASE_ID DESTINATION --remote ALIAS --remotes CONFIG
---evidence DIRECTORY` writes a verified stored ZIP archive. It uses ZIP64 when needed.
-The command reads the exact remote release and checks all declared payload bytes.
-It creates no local payload cache or unpacked checkout. Existing output is preserved.
-Incomplete downloads do not publish an archive. `--workers` selects one to eight SDK
-read workers. Native `--transfer-batch-size` applies to directory transfers.
-
-The graph limit remains 200,000 declared files. Each payload object remains limited to
-32 MiB. The archive writer keeps a ZIP member index in memory. Metadata edits inside
-an archive require a new archive. The tested archive-aware helpers can read OZX inputs.
-The earlier Katamari v2 metadata builder and reader require separate archive-path work.
-This command does not establish full Katamari OZX training support.
-
-## Experimental shared reference workflow
-
-`zarrsum-reference` publishes release documents to a shared filesystem, registers their
-exact IDs with the Scientific Dataset Catalog, lists versions, freezes a resolution,
-and prepares separate metadata with hard-linked payloads. See [REFERENCE-WORKFLOW.md](REFERENCE-WORKFLOW.md).
-The catalog client and remote extra are required. Tests use an owned HTTP catalog
-fixture. Filesystem preparation requires a mounted candidate on the checkout filesystem.
-It does not add S3 payload recovery or managed Hermes submission to this reference format.
-
-## Pin the native transfer executable
-
-Use an explicit executable and an approved SHA-256 for reproducible native transfers:
-
-```bash
-zarrsum-release pull "$CACHE" "$RELEASE" "$CHECKOUT" \
-  --remote test --remotes remotes.json --evidence evidence/pull \
-  --rclone-binary "$TOOLS/rclone" --rclone-sha256 "$EXPECTED_RCLONE_SHA256"
+```sh
+zarrsum-reference prepare A.resolved.json --snapshot-id "$SNAPSHOT_ID" \
+  --destination /path/to/this-job/inputs --local-platform reef \
+  --verification reference-only > this-job.preparation.json
 ```
 
-The same flags apply to `push`, `fetch`, and `prepare`. Obtain the expected digest
-from the approved tool package or deployment record. A mismatch refuses native
-execution before SDK credential lookup or copying. The executable is resolved to
-one absolute path and hashed once per operation. Later native calls refuse observed
-changes to its device, inode, length, mode, or timestamps.
+`reference-only` trusts payload identity and checks availability and declared lengths.
+It does not hash payload contents. `full` requires recorded full digests and reads all
+payload bytes. The receipt distinguishes these policies.
 
-Native transfer receipts contain `transport.version` and `transport.binary`, including
-`path`, `requested`, `sha256`, `expected_sha256`, and `pin_verified`. Preparation saves
-the same record under `fetch.transport`. Existing `transport_version` output remains.
-Without `--rclone-sha256`, the command records the observed digest and sets
-`pin_verified` to false. The default remains compatible with existing invocations.
+The job needs no catalog connection during preparation. It does not select latest.
+It writes separate text metadata and hard-links payloads from a mounted candidate.
+Hard links require the same filesystem and share bytes. They do not enforce immutability.
+Missing all declared copies causes refusal; another version is not substituted.
+This workflow does not yet stage reference-format payloads from S3.
 
-A complete-cache preparation does not load or execute rclone. Its empty fetch record
-does not claim a checked native pin. Offline checkout also needs no executable.
-`pull --ozx` uses the SDK only and refuses `--rclone-sha256`; its receipt does not
-claim rclone provenance. Binary checks do not change release IDs or byte verification.
+## Loader integration and current evidence
 
-## Optional Hermes library adapter
+A separate Katamari adapter prepares the selected inputs before manifest checks and
+loader construction. The model adapter remains a private review patch outside this
+package. Installing zarrsum does not install a general training launcher.
+The optional catalog and submission modules also provide bounded integration interfaces;
+they do not establish production deployment or automatic recovery from every dispatch loss.
 
-The experimental [Hermes file transport](HERMES.md) can replace the direct adapter
-through the Python boundary. It requires the reviewed file-only Hermes patch.
-It preserves exact keys, native pins, and release-layer BLAKE3 checks. The default
-installation and commands do not require Hermes. Managed Hermes jobs remain separate.
+Reef rehearsals on 2026-11-23 demonstrated two separate paths:
+
+- S3 recovery of 294 logical HPA files and 16,004,606 bytes into an empty cache, then
+  512 matching samples through four workers. The S3 fixture stopped before loading.
+- Frozen-reference A/B metadata publication with 5,120 samples and 16 clean worker exits.
+  A kept its original metadata while B was published. A replay passed with the catalog
+  fixture stopped. Missing inputs refused before loading.
+
+These used real HPA images, private fixture services, and CPU data loading.
+They stopped before model construction. They do not establish GPU training,
+checkpoint restart, production catalog operation, or one combined new-format S3 path.
+See [REFERENCE-WORKFLOW.md](REFERENCE-WORKFLOW.md) for the reference workflow and
+[LOCATIONS.md](LOCATIONS.md) for retained-release preparation.
+
+## Direct OZX output
+
+`zarrsum-release pull --ozx` writes a checked ZIP/ZIP64 archive directly from S3.
+It creates no unpacked checkout or local payload cache. It preserves existing output.
+It checks declared payload bytes and publishes no archive after incomplete recovery.
+SDK read workers are separate from native directory-transfer batch settings.
+
+```sh
+zarrsum-release pull --ozx "$RELEASE_ID" output.ozx --remote test \
+  --remotes remotes.json --evidence evidence/ozx
+```
+
+Archive-aware helpers and direct ZIP reads have passed bounded tests.
+The current Katamari v2 metadata builder and reader still need archive-path integration.
+No submitted OZX training result is claimed. See [RELEASES.md](RELEASES.md).
+
+## Limits
+
+These bounds apply to different interfaces. They are not organizational policy.
+
+| Interface | Current bound |
+|---|---|
+| Retained-release remote graph | 200,000 declared files; 32 MiB per metadata or payload object. |
+| Remote plan | 10,000 entries per child; at most 64 children; 64 KiB index and 32 MiB child documents. |
+| Native copy batch | Direct rclone: 1–1,024 exact keys, default 64. Optional Hermes: at most 256. |
+| Remote graph scratch | Private SQLite workspace; 8 MiB page cache and 2 GiB database bound per workspace. Other memory is additional. |
+| Reference registration | 10,000 physical members and a 16 MiB descriptor. |
+| Reference preparation | Mounted source and destination on the same filesystem. |
+| OZX writer | Same remote graph/object bounds; ZIP member index remains in memory. |
+
+Set `TMPDIR` to private scratch with sufficient capacity for remote graph processing.
+Do not confuse a configured bound with a completed test at that size.
+Two-host remote correctness passed at 100,000 distinct synthetic files.
+Separate transfers of individual synthetic files up to 8 GiB did not remove the
+release-object limit. Small-file and large-file experiments are not petabyte benchmarks.
+
+## Tests and detailed guides
+
+```sh
+pip install -e '.[test,remote]'
+pytest
+```
+
+Some integration checks require optional external packages or fixture tools.
+Read their requirements before selecting a test subset.
+The suite covers normalized identity, retained releases, corruption refusal, exact
+transfer membership, reference evidence, catalog resolution, and submission state.
+
+- [SPEC.md](SPEC.md): normalized Zarr IDs.
+- [RELEASES.md](RELEASES.md): declared membership, retained publication, and recovery.
+- [LOCATIONS.md](LOCATIONS.md): candidate locations and access configuration.
+- [REFERENCE-POC.md](REFERENCE-POC.md): seven reference registration modes.
+- [REFERENCE-WORKFLOW.md](REFERENCE-WORKFLOW.md): shared publication and frozen preparation.
+- [HERMES.md](HERMES.md): optional library and HTTP transport integration.
+- [MANAGED-TRANSFERS.md](MANAGED-TRANSFERS.md): managed submission and reconciliation contract.

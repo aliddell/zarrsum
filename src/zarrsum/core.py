@@ -21,8 +21,7 @@ network filesystem the per-directory ``readdir`` latency, not the bytes, dominat
 combine phase is pure in-memory hashing. The id does not depend on the worker count or the
 walk order. A serial discovery path is kept for cross-checking.
 
-See ``data-versioning/design/zarr-content-hash.md`` and the 2026-10-16 / 2026-10-19 /
-2026-10-20 decisions.
+See ``SPEC.md`` for the content ID format.
 """
 from __future__ import annotations
 
@@ -88,11 +87,11 @@ def _h(tag: str, items: list[bytes]) -> bytes:
 
 
 def _hash_file_bytes(path: str) -> bytes:
-    """BLAKE3 of the file bytes, on one thread. Files are already hashed concurrently by the
-    worker pool, so a BLAKE3 thread pool per file only oversubscribes the CPUs: on one Reef node
-    (64 workers, 1.3 GB shards) ``max_threads=AUTO`` cost 17% against a plain read, and one
-    thread matched the read rate with identical digests
-    (``data-versioning/reference/2026-10-28-reef-distributed-byte-pass.md``)."""
+    """Hash file bytes with one BLAKE3 thread.
+
+    The worker pool hashes files concurrently. A separate BLAKE3 thread pool for
+    each file can oversubscribe the CPUs.
+    """
     try:
         h = blake3()
         with open(path, "rb") as f:
